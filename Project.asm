@@ -10,6 +10,8 @@ COLOR_SKY equ 1
 
 KEY_LEFT equ 4Bh
 KEY_RIGHT equ 4Dh
+KEY_UP equ 48h
+KEY_DOWN equ 50h
 KEY_SPACE equ 39h
 KEY_ENTER equ 1Ch
 KEY_ESCAPE equ 01h
@@ -26,6 +28,7 @@ TILE_BRICK equ 2
 TILE_QUESTION_COIN equ 3
 TILE_QUESTION_MUSHROOM equ 4
 TILE_EMPTY_BLOCK equ 5
+TILE_STAIR equ 10
 TILE_PIPE_TOP_LEFT equ 6
 TILE_PIPE_TOP_RIGHT equ 7
 TILE_PIPE_BODY_LEFT equ 8
@@ -50,6 +53,8 @@ STATE_PAUSED equ 2
 STATE_DYING equ 3
 STATE_LIFE_LOST equ 4
 STATE_GAME_OVER equ 5
+STATE_WIN_SEQUENCE equ 6
+STATE_LEVEL_COMPLETE equ 7
 
 KEY_P equ 19h
 
@@ -100,10 +105,38 @@ start:
     je .wait
     mov [last_ticks],ax
 
-    ; ESC quits the game and returns to DOS
+    ; Handle ESC only once per key press
     cmp byte [key_states+KEY_ESCAPE],1
+    jne .escape_release
+
+    cmp byte [escape_was_down],1
+    je .state_check
+
+    mov byte [escape_was_down],1
+
+    cmp byte [game_state],STATE_TITLE
     je QuitGame
 
+    cmp byte [game_state],STATE_PLAYING
+    je .return_title
+
+    cmp byte [game_state],STATE_PAUSED
+    je .return_title
+
+    jmp .state_check
+
+.escape_release:
+    mov byte [escape_was_down],0
+    jmp .state_check
+
+.return_title:
+    mov byte [game_state],STATE_TITLE
+    mov byte [menu_selection],0
+    mov byte [menu_key_was_down],0
+    mov byte [pause_was_down],0
+    jmp .render
+
+.state_check:
     cmp byte [game_state],STATE_TITLE
     je .title
 
@@ -155,9 +188,14 @@ start:
     cmp byte [game_state],STATE_PLAYING
     jne .render
 
-    call UpdateEnemies
-    call UpdateMushroom
-    jmp .render
+call UpdateEnemies
+call UpdateMushroom
+
+cmp byte [game_state],STATE_PLAYING
+jne .render
+
+call CheckFlag
+jmp .render
 
 .title:
     call UpdateTitleMenu
@@ -246,22 +284,38 @@ KeyboardISR:
     push ds
     push cs
     pop ds
+
     in al,60h
     mov bl,al
-    in al,61h                       ; acknowledge keyboard controller
+    xor bh,bh
+
+    in al,61h
     mov ah,al
     or al,80h
     out 61h,al
     and ah,7Fh
     mov al,ah
     out 61h,al
+
     mov al,bl
-    shr al,7                        ; 1 = released
-    xor al,1                        ; 1 = pressed
+    cmp al,0E0h
+    je .extended_prefix
+
+    mov byte [e0_prefix],0
+
+    shr al,7
+    xor al,1
     and bx,7Fh
     mov [key_states+bx],al
+    jmp .keyboard_done
+
+.extended_prefix:
+    mov byte [e0_prefix],1
+
+.keyboard_done:
     mov al,20h
     out 20h,al
+
     pop ds
     pop bx
     pop ax
@@ -274,48 +328,74 @@ TimerISR:
 ; ==========================================
 ; RESET
 ; ==========================================
+
 ResetMap:
-    mov di,level_map
+    ; Clear original map
+    mov di,original_map
     mov cx,MAP_SIZE
     xor ax,ax
     rep stosb
 
-    xor bx,bx                       ; two ground rows, pits at columns 18-20 and 37-39
+    ; Create ground, leaving two pits
+    xor bx,bx
+
 .ground:
     lea ax,[bx-18]
     cmp ax,2
     jbe .next
+
     lea ax,[bx-37]
     cmp ax,2
     jbe .next
-    mov byte [level_map+600+bx],TILE_GROUND
-    mov byte [level_map+660+bx],TILE_GROUND
+
+    mov byte [original_map+600+bx],TILE_GROUND
+    mov byte [original_map+660+bx],TILE_GROUND
+
 .next:
     inc bx
     cmp bx,MAP_COLUMNS
     jb .ground
 
-    mov si,map_data                 ; tile byte, then word indices ending in 0
+    ; Add all map objects
+    mov si,map_data
+
 .tile:
     lodsb
     test al,al
-    jz .done
+    jz .copy_map
+
     mov dl,al
+
 .index:
     lodsw
     test ax,ax
     jz .tile
+
     mov bx,ax
-    mov [level_map+bx],dl
+    mov [original_map+bx],dl
     jmp .index
-.done:
+
+.copy_map:
+    ; Restore working map from original map
+    mov si,original_map
+    mov di,level_map
+    mov cx,MAP_SIZE
+    rep movsb
+
     ret
+
 
 ResetEnemies:
     mov si,enemy_init
     mov di,enemy_x
     mov cx,24
     rep movsw
+
+    mov di,enemy_grace
+    mov cx,16
+    xor ax,ax
+    rep stosb
+
     ret
 
 ResetPlayer:
@@ -326,12 +406,13 @@ ResetPlayer:
     mov cx,zero_end-zero_start
     rep stosb
     mov word [hero_x],32
-    mov word [hero_y],144
-    mov word [hero_previous_y],144
-    mov dword [hero_x_fp],8192
-    mov word [hero_y_fp],36864
+mov word [hero_y],136
+mov word [hero_previous_y],136
+mov dword [hero_x_fp],8192
+mov word [hero_y_fp],34816
     mov byte [hero_on_ground],1
     mov byte [hero_hp],1
+    mov word [invulnerability_ticks],0
     ret
 
 ; ==========================================
@@ -340,9 +421,26 @@ ResetPlayer:
 UpdateEnemies:
     xor bx,bx                       ; BX = enemy index * 2
 .loop:
-    mov ax,[enemy_state+bx]         ; 0 walking, 1 shell, 2 sliding shell, 3 dead
+    cmp byte [enemy_grace+bx],0
+    je .state_check
+    dec byte [enemy_grace+bx]
+
+.state_check:
+    mov ax,[enemy_state+bx]
+
     cmp ax,3
     je .next
+
+    cmp ax,4
+    jne .normal_state
+
+    cmp byte [enemy_grace+bx],0
+    jne .next
+
+    mov word [enemy_state+bx],3
+    jmp .next
+
+.normal_state:
     mov cx,[enemy_dir+bx]           ; +1 / -1
     mov si,[enemy_x+bx]
     cmp ax,2
@@ -401,44 +499,99 @@ UpdateEnemies:
 .store:
     mov [enemy_x+bx],si
 
+    cmp word [enemy_state+bx],2
+    jne .collide
+
+    call CheckShellHits
+
 .collide:
+    ; Check horizontal overlap
     mov ax,[hero_x]
     add ax,16
     cmp ax,[enemy_x+bx]
     jbe .next
+
     mov ax,[enemy_x+bx]
     add ax,16
     cmp ax,[hero_x]
     jbe .next
+
+    ; Check vertical overlap
     mov ax,[hero_y]
-    add ax,16
-    cmp ax,144
+add ax,24
+cmp ax,144
     jbe .next
+
     cmp word [hero_y],160
     jae .next
+
+    ; Stationary shell
     cmp word [enemy_state+bx],1
+    jne .check_sliding
+
+    cmp byte [enemy_grace+bx],0
+    jne .next
+
+    jmp .kick
+
+.check_sliding:
+    cmp word [enemy_state+bx],2
     je .kick
-    mov ax,[hero_y]                 ; moving upward: ignore
+
+.check_stomp:
+    ; Mario must be falling, not rising
+    mov ax,[hero_y]
     cmp ax,[hero_previous_y]
     jb .next
+
+    ; Previous feet must be at or above enemy top
     mov ax,[hero_previous_y]
-    add ax,16
-    cmp ax,144
+add ax,24
+cmp ax,144
     ja .side_hit
 
-    cmp word [enemy_state+bx],2     ; stomp
+    ; Already sliding shell
+    cmp word [enemy_state+bx],2
     je .shell
+
+    ; Goomba
     cmp word [enemy_type+bx],0
     jne .koopa
-mov word [enemy_state+bx],3
-add dword [score],200
-call CapScore
-jmp .bounce
+
+    mov word [enemy_state+bx],4
+mov byte [enemy_grace+bx],18
+mov ax,100
+jmp .stomp_score
+
 .koopa:
-    add dword [score],400
+    ; Turn Koopa into stationary shell
+    mov word [enemy_state+bx],1
+    mov byte [enemy_grace+bx],8
+    mov ax,400
+    jmp .stomp_score
+
+.stomp_score:
+    mov cl,[stomp_chain]
+    cmp cl,4
+    jbe .chain_shift
+    mov cl,4
+
+.chain_shift:
+    shl ax,cl
+    movzx eax,ax
+    add dword [score],eax
     call CapScore
+
+    cmp byte [stomp_chain],4
+    jae .bounce
+    inc byte [stomp_chain]
+    jmp .bounce
+
 .shell:
     mov word [enemy_state+bx],1
+    mov byte [enemy_grace+bx],8
+    mov byte [stomp_chain],0
+
 .bounce:
     mov word [hero_y],128
     call SaveHeroY
@@ -451,17 +604,21 @@ jmp .bounce
     cmp word [invulnerability_ticks],0
     jne .next
 
+    mov byte [stomp_chain],0
+
     cmp byte [hero_hp],2
-    mov byte [hero_hp],1
     jne .die
+
+    mov byte [hero_hp],1
     mov word [invulnerability_ticks],36
     jmp .done
+
 .die:
     call StartDeath
     jmp .done
-
 .kick:
     mov word [enemy_state+bx],2
+    mov byte [enemy_grace+bx],8
     mov word [enemy_dir+bx],1
     mov ax,[hero_x]
     cmp ax,[enemy_x+bx]
@@ -474,6 +631,49 @@ jmp .bounce
 .done:
     ret
 
+; Check whether a sliding shell hits another enemy
+CheckShellHits:
+    pusha
+
+    xor di,di
+
+.loop:
+    cmp di,bx
+    je .next
+
+    ; Only walking enemies and stationary shells
+    cmp word [enemy_state+di],0
+    je .check_overlap
+
+    cmp word [enemy_state+di],1
+    jne .next
+
+.check_overlap:
+    ; Check horizontal overlap
+    mov ax,[enemy_x+bx]
+    add ax,16
+    cmp ax,[enemy_x+di]
+    jbe .next
+
+    mov ax,[enemy_x+di]
+    add ax,16
+    cmp ax,[enemy_x+bx]
+    jbe .next
+
+    ; Enemy defeated
+    mov word [enemy_state+di],3
+
+    ; Award 500 points
+    add dword [score],500
+    call CapScore
+
+.next:
+    add di,2
+    cmp di,16
+    jb .loop
+
+    popa
+    ret
 ; ==========================================
 ; DRAWING
 ; ==========================================
@@ -553,87 +753,118 @@ DrawTile:
     pop si
     ret
 
+    ; Draw the complete level map
+DrawMap:
+    pusha
+
+    xor si,si
+    mov bp,MAP_ROWS
+    xor bx,bx
+
+.row:
+    mov di,[camera_x]
+    neg di
+    mov cx,MAP_COLUMNS
+
+.col:
+    mov dl,[level_map+si]
+    call DrawTile
+
+    inc si
+    add di,16
+    loop .col
+
+    add bx,16
+    dec bp
+    jnz .row
+
+    popa
+    ret
+
 ; Draw 8x8 sprite at 2x scale. SI = sprite, DI = x, BX = y, AH = colour used for colour 4
+; Draw 8x8 enemy sprites or 8x16 Mario sprite at 2x scale
+; SI = sprite, DI = x, BX = y, AH = colour used for colour 4
 DrawSprite:
     pusha
+
+   cmp si,mario_sprite
+jne .small_sprite
+mov bp,96
+jmp .cell
+
+.small_sprite:
     mov bp,64
+
 .cell:
     lodsb
     test al,al
     jz .skip
+
     cmp al,4
     jne .draw
     mov al,ah
+
 .draw:
     mov cx,2
     mov dx,cx
     call FillRect
+
 .skip:
     add di,2
     dec bp
     test bp,7
     jnz .cell
-    sub di,16
-    add bx,2
-    test bp,bp
-    jnz .cell
-    popa
-    ret
 
-DrawMap:
-    mov si,[camera_x]
-    mov bp,si
-    and bp,15                       ; pixel offset inside first column
-    shr si,4                        ; first visible map column
-    xor bx,bx
-.row:
-    xor cx,cx
-.col:
-    mov ax,si
-    add ax,cx
-    xor dx,dx                       ; outside the map = sky
-    cmp ax,MAP_COLUMNS
-    jae .draw
-    mov di,bx
-    shr di,4
-    imul di,di,MAP_COLUMNS
-    add di,ax
-    mov dl,[level_map+di]
-.draw:
-    mov di,cx
-    shl di,4
-    sub di,bp
-    call DrawTile
-    inc cx
-    cmp cx,21
-    jb .col
-    add bx,16
-    cmp bx,MAP_ROWS*16
-    jb .row
+    sub di,16
+add bx,2
+test bp,bp
+jnz .cell
+
+    popa
     ret
 
 DrawEnemies:
     xor bp,bp
+
 .loop:
     cmp word [enemy_state+bp],3
     je .next
-    mov si,goomba_sprite
-    cmp word [enemy_type+bp],0
-    je .draw
-    mov si,koopa_sprite
-    cmp word [enemy_state+bp],0
-    je .draw
-    mov si,koopa_shell_sprite
-.draw:
+
     mov di,[enemy_x+bp]
     sub di,[camera_x]
+
+    cmp word [enemy_state+bp],4
+    je .flat
+
+    mov si,goomba_sprite
+
+    cmp word [enemy_type+bp],0
+    je .draw
+
+    mov si,koopa_sprite
+
+    cmp word [enemy_state+bp],0
+    je .draw
+
+    mov si,koopa_shell_sprite
+    jmp .draw
+
+.flat:
+    mov bx,156
+    mov si,goomba_flat_shape
+    call DrawShape
+    jmp .next
+
+.draw:
     mov bx,144
     mov ah,4
     call DrawSprite
+
 .next:
     add bp,2
     cmp bp,16
     jb .loop
+
     ret
 
 DrawMushroom:
@@ -667,9 +898,18 @@ PrintStr:
     ret
 
 ; EAX = number
+; EAX = number
 PrintNumber:
+    xor cx,cx
+    jmp PrintFixedNumber
+
+; EAX = number, CL = required number of digits
+PrintFixedNumber:
+    push bp
+    movzx bp,cl
     mov ebx,10
     xor cx,cx
+
 .divide:
     xor edx,edx
     div ebx
@@ -677,6 +917,14 @@ PrintNumber:
     inc cx
     test eax,eax
     jnz .divide
+
+.pad:
+    cmp cx,bp
+    jae .print
+    push word 0
+    inc cx
+    jmp .pad
+
 .print:
     pop ax
     add al,'0'
@@ -684,33 +932,61 @@ PrintNumber:
     mov bx,15
     int 10h
     loop .print
+
+    pop bp
     ret
 
 DrawHUD:
-    xor dx,dx
+    ; Score - 6 digits
+    mov dx,0000h
     mov si,hud_score
     call PrintAt
     mov eax,[score]
-    call PrintNumber
+    mov cl,6
+    call PrintFixedNumber
+
+    ; Coins - 2 digits
+    mov dx,0010h
     mov si,hud_coins
-    call PrintStr
+    call PrintAt
     movzx eax,word [coins]
-    call PrintNumber
+    mov cl,2
+    call PrintFixedNumber
+
+    ; World
+    mov dx,001Ch
+    mov si,hud_world
+    call PrintAt
+
+    ; Lives
+    mov dx,0100h
     mov si,hud_lives
-    call PrintStr
+    call PrintAt
     movzx eax,byte [lives]
-    call PrintNumber
+    mov cl,2
+    call PrintFixedNumber
+
+    ; Time - 3 digits
+    mov dx,010Ch
     mov si,hud_time
-    call PrintStr
+    call PrintAt
     movzx eax,word [game_time]
-    call PrintNumber
-    mov si,hud_power
-    call PrintStr
+    mov cl,3
+    call PrintFixedNumber
+
+    ; Health
+    mov dx,0118h
+    mov si,hud_health
+    call PrintAt
+
     mov si,hud_small
     cmp byte [hero_hp],2
-    jne PrintStr
+    jne .health
     mov si,hud_super
-    jmp PrintStr
+
+.health:
+    call PrintStr
+    ret
 
 RenderFrame:
     mov es,[framebuffer_segment]    ; clear to sky
@@ -727,8 +1003,14 @@ RenderFrame:
     xor ax,ax
 .cam_max:
     cmp ax,640
-    jbe .cam_set
+    jbe .cam_check
     mov ax,640
+
+.cam_check:
+    cmp ax,[camera_x]
+    jae .cam_set
+    mov ax,[camera_x]
+
 .cam_set:
     mov [camera_x],ax
 
@@ -737,7 +1019,26 @@ RenderFrame:
     call DrawMushroom
 
     cmp byte [game_state],STATE_DYING
-    ja .panel
+    je .draw_hero
+
+    cmp byte [game_state],STATE_LIFE_LOST
+    je .panel
+
+    cmp byte [game_state],STATE_GAME_OVER
+    je .panel
+
+    cmp byte [game_state],STATE_LEVEL_COMPLETE
+    je .panel
+
+    ; Blink Mario while invulnerable
+    cmp word [invulnerability_ticks],0
+    je .draw_hero
+
+    test byte [timer_ticks],1
+    jnz .present
+
+.draw_hero:
+.show_hero:
     mov di,[hero_x]
     sub di,[camera_x]
     mov bx,[hero_y]
@@ -771,6 +1072,9 @@ RenderFrame:
 cmp byte [game_state],STATE_PLAYING
 je DrawHUD
 
+cmp byte [game_state],STATE_LEVEL_COMPLETE
+je .level_complete
+
 cmp byte [game_state],STATE_TITLE
 je .title
 
@@ -789,13 +1093,67 @@ mov dx,0C0Ah
 jmp PrintAt
 
 .title:
-mov dx,080Ah
-mov si,title_msg
-call PrintAt
-mov dx,0A0Ah
-mov si,start_msg
-call PrintAt
-jmp .done
+    mov dx,080Ah
+    mov si,title_msg
+    call PrintAt
+
+    ; Draw START GAME
+    mov dx,0A0Ah
+    mov si,start_msg
+    call PrintAt
+
+    ; Draw EXIT
+    mov dx,0C0Ah
+    mov si,exit_msg
+    call PrintAt
+
+    ; Highlight selected option
+    cmp byte [menu_selection],0
+    jne .select_exit
+
+    mov dx,0A08h
+    mov si,selected_marker
+    call PrintAt
+    jmp .menu_help
+
+.select_exit:
+    mov dx,0C08h
+    mov si,selected_marker
+    call PrintAt
+
+.menu_help:
+    mov dx,0E05h
+    mov si,menu_help_msg
+    call PrintAt
+    jmp .done
+
+.level_complete:
+    mov dx,080Ah
+    mov si,level_complete_msg
+    call PrintAt
+
+    mov dx,0A08h
+    mov si,hud_score
+    call PrintAt
+    mov eax,[score]
+    call PrintNumber
+
+    mov dx,0C08h
+    mov si,hud_coins
+    call PrintAt
+    movzx eax,word [coins]
+    call PrintNumber
+
+    mov dx,0E08h
+    mov si,hud_time
+    call PrintAt
+    movzx eax,word [game_time]
+    call PrintNumber
+
+    mov dx,1005h
+    mov si,level_complete_help
+    call PrintAt
+    jmp .done
 
 .pause:
 mov dx,0A0Ah
@@ -826,18 +1184,27 @@ GetTile:
     ret
 
 ; AX = x, DX = y  ->  AL = 1 if solid (sky, coin and flag are not). Keeps all other registers
+; AX = x, DX = y -> AL = 1 if solid
 CheckSolid:
     push si
     call GetTile
     pop si
-    test al,al
-    jz .done
-    sub al,TILE_COIN
-    cmp al,1
-    seta al
-.done:
+
+    cmp al,TILE_SKY
+    je .not_solid
+
+    cmp al,TILE_COIN
+    je .not_solid
+
+    cmp al,TILE_FLAG
+    je .not_solid
+
+    mov al,1
     ret
 
+.not_solid:
+    xor al,al
+    ret
 ; CX = fixed offset; probes three points of Mario's box (offsets 1, 8, 15 on the other axis).
 ; HeroSide: CX is an X offset.  HeroVert: CX is a Y offset.  ZF clear = something solid
 HeroSide:
@@ -928,6 +1295,21 @@ UpdatePhysics:
     jbe .set_x
     mov eax,HERO_MAX_X_FP
 .set_x:
+    mov ebx,[camera_x]
+    shl ebx,8
+    cmp eax,ebx
+    jae .check_right_limit
+    mov eax,ebx
+
+.check_right_limit:
+    mov ebx,[camera_x]
+    add ebx,304
+    shl ebx,8
+    cmp eax,ebx
+    jbe .store_position
+    mov eax,ebx
+
+.store_position:
     mov [hero_x_fp],eax
     shr eax,8
     mov [hero_x],ax
@@ -961,7 +1343,7 @@ UpdatePhysics:
 .ground:                            ; still standing on something?
     cmp byte [hero_on_ground],1
     jne .jump_input
-    mov cx,16
+    mov cx,24
     call HeroVert
     jnz .jump_input
     mov byte [hero_on_ground],0
@@ -1018,13 +1400,13 @@ UpdatePhysics:
 .direction:
     cmp word [hero_vy],0
     jl .head
-    mov cx,16                       ; falling: feet
-    call HeroVert
-    jz .pit
-    mov ax,[hero_y]
-    add ax,16
-    and ax,0FFF0h
-    sub ax,16
+    mov cx,24                  ; falling: feet
+call HeroVert
+jz .pit
+mov ax,[hero_y]
+add ax,24
+and ax,0FFF0h
+sub ax,24
     mov [hero_y],ax
     call SaveHeroY
     mov word [hero_vy],0
@@ -1188,9 +1570,9 @@ UpdateMushroom:
     add ax,12
     cmp ax,[hero_y]
     jbe .done
-    mov ax,[hero_y]
-    add ax,16
-    cmp ax,[mushroom_y]
+   mov ax,[hero_y]
+add ax,24
+cmp ax,[mushroom_y]
     jbe .done
     mov byte [hero_hp],2
     add dword [score],1000
@@ -1203,10 +1585,47 @@ UpdateMushroom:
 ; ==========================================
 ; TITLE MENU
 ; ==========================================
+; ==========================================
+; TITLE MENU
+; ==========================================
 UpdateTitleMenu:
+
+    ; Up and Down selection
+    cmp byte [menu_key_was_down],0
+    jne .release_check
+
+    cmp byte [key_states+KEY_UP],1
+    jne .check_down
+
+    mov byte [menu_selection],0
+    mov byte [menu_key_was_down],1
+    jmp .enter_check
+
+.check_down:
+    cmp byte [key_states+KEY_DOWN],1
+    jne .enter_check
+
+    mov byte [menu_selection],1
+    mov byte [menu_key_was_down],1
+    jmp .enter_check
+
+.release_check:
+    cmp byte [key_states+KEY_UP],1
+    je .enter_check
+
+    cmp byte [key_states+KEY_DOWN],1
+    je .enter_check
+
+    mov byte [menu_key_was_down],0
+
+.enter_check:
     cmp byte [key_states+KEY_ENTER],1
     jne .done
 
+    cmp byte [menu_selection],1
+    je .exit
+
+    ; Start a new game
     mov byte [game_state],STATE_PLAYING
     mov byte [menu_selection],0
     mov byte [pause_was_down],0
@@ -1220,6 +1639,10 @@ UpdateTitleMenu:
     mov dword [score],0
 
     call ResetPlayer
+    jmp .done
+
+.exit:
+    jmp QuitGame
 
 .done:
     ret
@@ -1228,6 +1651,60 @@ UpdateTitleMenu:
 ; ==========================================
 ; GAME STATES
 ; ==========================================
+
+CheckFlag:
+    cmp word [hero_x],928
+    jbe .done
+
+    cmp word [hero_y],144
+    jae .done
+
+    mov ax,[hero_y]
+add ax,24
+shr ax,4
+
+    cmp ax,3
+    jbe .top
+    cmp ax,4
+    je .row4
+    cmp ax,5
+    je .row5
+    cmp ax,7
+    jbe .row6
+    mov eax,100
+    jmp .award
+
+.top:
+    mov eax,5000
+    jmp .award
+
+.row4:
+    mov eax,2000
+    jmp .award
+
+.row5:
+    mov eax,800
+    jmp .award
+
+.row6:
+    mov eax,400
+
+.award:
+    add dword [score],eax
+    call CapScore
+
+mov word [hero_x],928
+mov dword [hero_x_fp],237568
+    mov word [hero_vx],0
+    mov word [hero_vy],0
+
+    mov byte [game_state],STATE_WIN_SEQUENCE
+    mov byte [win_phase],0
+    mov word [state_ticks],0
+
+.done:
+    ret
+
 StartDeath:
     cmp byte [game_state],STATE_PLAYING
     jne .done
@@ -1241,66 +1718,158 @@ StartDeath:
 
 UpdateGameState:
     mov al,[game_state]
+
+    cmp al,STATE_DYING
+    je .dying
+
     cmp al,STATE_LIFE_LOST
     je .life_lost
-    ja .game_over
 
-    inc word [state_ticks]          ; dying animation
+    cmp al,STATE_GAME_OVER
+    je .game_over
+
+    cmp al,STATE_WIN_SEQUENCE
+    je .win_sequence
+
+    cmp al,STATE_LEVEL_COMPLETE
+    je .level_complete
+
+    ret
+
+.dying:
+    inc word [state_ticks]
+
     mov ax,[hero_vy]
     add [hero_y_fp],ax
     add word [hero_vy],GRAVITY
+
     mov ax,[hero_y_fp]
     shr ax,8
     mov [hero_y],ax
+
     cmp word [state_ticks],27
     jb .done
-    mov byte [game_state],STATE_LIFE_LOST
+
+    dec byte [lives]
+
     cmp byte [lives],0
     je .over
-    dec byte [lives]
-    jnz .reset_ticks
+
+    mov byte [game_state],STATE_LIFE_LOST
+    mov word [state_ticks],0
+    ret
+
 .over:
     mov byte [game_state],STATE_GAME_OVER
-.reset_ticks:
     mov word [state_ticks],0
-.done:
     ret
 
 .life_lost:
     inc word [state_ticks]
     cmp word [state_ticks],36
-    jae .restart
+    jb .done
+
+    ; Reset the level after losing a life
+    mov word [game_time],START_TIME
+    mov word [second_ticks],0
+    mov word [state_ticks],0
+
+    call ResetPlayer
+
+    mov byte [game_state],STATE_PLAYING
     ret
+
+.win_sequence:
+    inc word [state_ticks]
+
+    cmp byte [win_phase],0
+    jne .win_walk
+
+    ; Slide Mario down to the flagpole base
+    cmp word [hero_y],136
+    jae .win_check
+
+    add word [hero_y],2
+    cmp word [hero_y],136
+    jb .win_check
+
+    mov word [hero_y],136
+
+.win_check:
+    cmp word [state_ticks],18
+    jb .done
+
+    mov byte [win_phase],1
+    mov word [state_ticks],0
+    ret
+
+.win_walk:
+    add word [hero_x],2
+    add dword [hero_x_fp],512
+
+    cmp word [state_ticks],18
+    jb .done
+
+    movzx eax,word [game_time]
+    imul eax,50
+    add dword [score],eax
+    call CapScore
+
+    mov byte [game_state],STATE_LEVEL_COMPLETE
+    mov word [state_ticks],0
+    ret
+
+.level_complete:
+    cmp byte [key_states+KEY_ENTER],1
+    jne .done
+
+    mov byte [key_states+KEY_ENTER],0
+    mov byte [game_state],STATE_TITLE
+    mov byte [menu_selection],0
+    mov byte [menu_key_was_down],0
+    ret
+
 
 .game_over:
     cmp byte [key_states+KEY_ENTER],1
     jne .done
+
     mov byte [lives],START_LIVES
     mov dword [score],0
     mov word [coins],0
-.restart:
     mov word [game_time],START_TIME
     mov word [second_ticks],0
     mov word [state_ticks],0
-    mov byte [game_state],STATE_PLAYING
-    jmp ResetPlayer
+
+    call ResetPlayer
+
+    mov byte [game_state],STATE_TITLE
+
+.done:
+    ret
 
 ; ==========================================
 ; DATA
 ; ==========================================
 memory_error_msg db 'Not enough memory for framebuffer.$'
 title_msg db 'MARIO GAME',0
-start_msg db 'PRESS ENTER TO START',0
+start_msg db 'START GAME',0
+exit_msg db 'EXIT',0
+selected_marker db '>',0
+menu_help_msg db 'UP/DOWN SELECT - ENTER',0
 pause_msg db 'PAUSED - P TO RESUME',0
 hud_score db ' SCORE: ',0
 hud_coins db '  COINS: ',0
 hud_lives db '  LIVES: ',0
 hud_time db '  TIME: ',0
-hud_power db '  POWER: ',0
-hud_small db 'SMALL',0
-hud_super db 'SUPER',0
+hud_world db ' WORLD 1-1',0
+hud_health db '  HEALTH: ',0
+hud_small db 3,'-',0
+hud_super db 3,3,0
 life_lost_msg db 'LIFE LOST - RESTARTING',0
 game_over_msg db 'GAME OVER - PRESS ENTER',0
+level_complete_msg db 'LEVEL COMPLETE!',0
+level_complete_help db 'PRESS ENTER TO RETURN',0
 
 probes db 1,8,15
 
@@ -1322,9 +1891,12 @@ map_data:
     dw 562,523,583,0
     db TILE_PIPE_BODY_RIGHT
     dw 563,524,584,0
-    db TILE_FLAG
-    dw 239,299,359,419,479,539,599,0
-    db 0
+db TILE_STAIR
+dw 590,531,591,472,532,592,413,473,533,593,599,0
+
+db TILE_FLAG
+dw 179,239,299,359,419,479,539,0
+db 0
 
 ; tile shapes: (dx,dy,w,h,colour)... 0FFh
 tile_shapes dw 0,sh_ground,sh_brick,sh_qcoin,sh_qmush,sh_empty,sh_pipe,sh_pipe,sh_pipe,sh_pipe,sh_ground,sh_coin,sh_flag
@@ -1339,13 +1911,24 @@ sh_flag db 0,0,16,16,15,0FFh
 mushroom_shape db 0,0,6,12,2, 3,6,6,6,15, 3,2,2,2,15,0FFh
 
 mario_sprite:
+    ; Head
     db 0,0,4,4,4,4,0,0
     db 0,4,4,4,4,4,4,0
     db 6,6,14,14,14,14,6,6
     db 6,14,14,14,14,14,14,6
-    db 0,0,4,4,4,4,0,0
+
+    ; Body and arms
     db 0,4,4,4,4,4,4,0
-    db 0,1,1,0,0,1,1,0
+    db 4,4,4,4,4,4,4,4
+    db 0,1,1,1,1,1,1,0
+    db 0,1,1,1,1,1,1,0
+
+    ; Legs
+    db 0,6,6,0,0,6,6,0
+    db 0,6,6,0,0,6,6,0
+
+    ; Shoes
+    db 6,6,6,0,0,6,6,6
     db 6,6,6,0,0,6,6,6
 goomba_sprite:
     db 0,0,4,4,4,4,0,0
@@ -1356,6 +1939,12 @@ goomba_sprite:
     db 0,4,4,4,4,4,4,0
     db 4,4,0,0,0,0,4,4
     db 4,4,0,0,0,0,4,4
+
+    goomba_flat_shape:
+    db 0,0,16,4,4
+    db 2,0,2,2,14
+    db 12,0,2,2,14
+    db 0FFh
 koopa_sprite:
     db 0,0,14,14,14,14,0,0
     db 0,14,14,14,14,14,14,0
@@ -1378,7 +1967,7 @@ koopa_shell_sprite:
 ; enemy start data: x[8], dir[8], state[8]
 enemy_init dw 96,240,400,520,760,880,640,840
            dw 1,-1,1,-1,1,-1,1,-1
-           dw 0,0,0,0,0,0,0,0
+           dw 0,0,0,0,0,0,3,3
 
 enemy_type dw 0,0,0,0,1,1,0,1
 
@@ -1399,7 +1988,9 @@ second_ticks dw 0
 game_state db STATE_TITLE
 state_ticks dw 0
 menu_selection db 0
+menu_key_was_down db 0
 pause_was_down db 0
+escape_was_down db 0
 
 ; cleared by ResetPlayer
 zero_start:
@@ -1409,7 +2000,9 @@ jump_was_down db 0
 air_jumps db 0
 camera_x dw 0
 invulnerability_ticks dw 0
+stomp_chain db 0
 mushroom_active db 0
+win_phase db 0
 mushroom_x dw 0
 mushroom_y dw 0
 mushroom_dir dw 0
@@ -1419,13 +2012,16 @@ zero_end:
 enemy_x times 24 dw 0
 enemy_dir equ enemy_x+16
 enemy_state equ enemy_x+32
+enemy_grace times 16 db 0
 
 key_states times 128 db 0
+e0_prefix db 0
 old_int8 dd 0
 old_int9 dd 0
 timer_ticks dw 0
 last_ticks dw 0
 framebuffer_segment dw 0
+original_map times MAP_SIZE db 0
 level_map times MAP_SIZE db 0
 
 program_end:
