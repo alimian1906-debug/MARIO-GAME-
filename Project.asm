@@ -396,6 +396,16 @@ ResetEnemies:
     xor ax,ax
     rep stosb
 
+    mov di,enemy_y
+    mov cx,8
+    mov ax,144
+    rep stosw
+
+    mov di,enemy_vy
+    mov cx,8
+    xor ax,ax
+    rep stosw
+
     ret
 
 ResetPlayer:
@@ -431,6 +441,24 @@ UpdateEnemies:
     cmp ax,3
     je .next
 
+    cmp ax,5
+    jne .flattened_check
+
+    ; Activate when within one tile of visible screen
+    mov ax,[enemy_x+bx]
+    add ax,16
+    cmp ax,[camera_x]
+    jb .next
+
+    mov ax,[camera_x]
+    add ax,336
+    cmp [enemy_x+bx],ax
+    ja .next
+
+    mov word [enemy_state+bx],0
+    jmp .normal_state
+
+.flattened_check:
     cmp ax,4
     jne .normal_state
 
@@ -441,64 +469,154 @@ UpdateEnemies:
     jmp .next
 
 .normal_state:
-    mov cx,[enemy_dir+bx]           ; +1 / -1
-    mov si,[enemy_x+bx]
-    cmp ax,2
-    je .slide
-    cmp ax,1
+    ; Stationary shells do not move
+    cmp word [enemy_state+bx],1
     je .collide
 
-    add si,cx                       ; walking: candidate position
-    mov bp,si
+    mov si,[enemy_x+bx]
+    mov cx,[enemy_dir+bx]
+
+    ; Sliding shell moves 3 pixels
+    cmp word [enemy_state+bx],2
+    jne .walking
+
     test cx,cx
-    jl .probe
-    add bp,15                       ; leading edge when walking right
-.probe:
-    mov ax,bp                       ; wall ahead?
-    mov dx,152
+    js .shell_left
+    add si,3
+    jmp .wall_probe
+
+.shell_left:
+    sub si,3
+    jmp .wall_probe
+
+.walking:
+    add si,cx
+
+.wall_probe:
+    ; Check wall in front
+    mov ax,si
+    test cx,cx
+    js .left_probe
+    add ax,15
+    jmp .check_wall
+
+.left_probe:
+    dec ax
+
+.check_wall:
+    mov dx,[enemy_y+bx]
+    add dx,8
     call CheckSolid
     test al,al
     jnz .turn
-    xor di,di                       ; another enemy in the way?
-.enemy:
+    ; Check collision with other active enemies
+    xor di,di
+
+.enemy_check:
     cmp di,bx
     je .enemy_next
+
     cmp word [enemy_state+di],3
     je .enemy_next
+
+    cmp word [enemy_state+di],5
+    je .enemy_next
+
+    mov ax,si
+    add ax,16
+    cmp ax,[enemy_x+di]
+    jbe .enemy_next
+
     mov ax,[enemy_x+di]
-    lea dx,[si+16]
-    cmp ax,dx
-    jae .enemy_next
     add ax,16
     cmp ax,si
-    ja .turn
+    jbe .enemy_next
+
+    jmp .turn
+
 .enemy_next:
     add di,2
     cmp di,16
-    jb .enemy
-    mov ax,bp                       ; ground ahead?
-    mov dx,160
+    jb .enemy_check
+
+    ; Koopas turn at platform edges; Goombas walk off
+    cmp word [enemy_state+bx],2
+    je .move
+
+    cmp word [enemy_type+bx],0
+    je .move
+
+    mov ax,si
+    test cx,cx
+    js .left_edge
+    add ax,8
+    jmp .check_edge
+
+.left_edge:
+    dec ax
+
+.check_edge:
+    mov dx,[enemy_y+bx]
+    add dx,16
     call CheckSolid
     test al,al
-    jnz .move
-.turn:
-    neg word [enemy_dir+bx]
-    jmp .collide
+    jz .turn
 
-.slide:
-    imul ax,cx,3
-    add si,ax
+
 .move:
     cmp si,928
     jbe .min
     mov si,928
+
 .min:
     cmp si,32
     jae .store
     mov si,32
+
 .store:
     mov [enemy_x+bx],si
+    jmp .gravity
 
+.turn:
+    neg word [enemy_dir+bx]
+    jmp .collide
+
+.gravity:
+    ; Apply gravity to enemies
+    mov ax,[enemy_vy+bx]
+    add ax,0080h
+    cmp ax,0400h
+    jbe .fall_speed
+    mov ax,0400h
+
+.fall_speed:
+    mov [enemy_vy+bx],ax
+    shr ax,8
+    add [enemy_y+bx],ax
+
+    ; Check ground below the enemy
+    mov ax,[enemy_x+bx]
+    add ax,8
+    mov dx,[enemy_y+bx]
+    add dx,16
+    call CheckSolid
+    test al,al
+    jz .fall_check
+
+    mov dx,[enemy_y+bx]
+    add dx,16
+    and dx,0FFF0h
+    sub dx,16
+    mov [enemy_y+bx],dx
+    mov word [enemy_vy+bx],0
+
+.fall_check:
+    cmp word [enemy_y+bx],192
+    jb .enemy_alive
+    mov word [enemy_state+bx],3
+    jmp .next
+
+.enemy_alive:
     cmp word [enemy_state+bx],2
     jne .collide
 
@@ -516,13 +634,14 @@ UpdateEnemies:
     cmp ax,[hero_x]
     jbe .next
 
-    ; Check vertical overlap
     mov ax,[hero_y]
-add ax,24
-cmp ax,144
+    add ax,24
+    cmp ax,[enemy_y+bx]
     jbe .next
 
-    cmp word [hero_y],160
+    mov ax,[enemy_y+bx]
+    add ax,16
+    cmp [hero_y],ax
     jae .next
 
     ; Stationary shell
@@ -536,7 +655,11 @@ cmp ax,144
 
 .check_sliding:
     cmp word [enemy_state+bx],2
-    je .kick
+    jne .check_stomp
+
+    ; Ignore the shell briefly after Mario kicks it
+    cmp byte [enemy_grace+bx],0
+    jne .next
 
 .check_stomp:
     ; Mario must be falling, not rising
@@ -546,11 +669,11 @@ cmp ax,144
 
     ; Previous feet must be at or above enemy top
     mov ax,[hero_previous_y]
-add ax,24
-cmp ax,144
+    add ax,24
+    cmp ax,[enemy_y+bx]
     ja .side_hit
 
-    ; Already sliding shell
+    ; Stomping a sliding shell stops it
     cmp word [enemy_state+bx],2
     je .shell
 
@@ -622,8 +745,14 @@ jmp .stomp_score
     mov word [enemy_dir+bx],1
     mov ax,[hero_x]
     cmp ax,[enemy_x+bx]
-    jb .next
+    jb .kick_score
     mov word [enemy_dir+bx],-1
+
+.kick_score:
+    ; Award 400 points for kicking the shell
+    add dword [score],400
+    call CapScore
+    jmp .next
 .next:
     add bx,2
     cmp bx,16
@@ -638,18 +767,15 @@ CheckShellHits:
     xor di,di
 
 .loop:
+    ; Do not compare shell against itself
     cmp di,bx
     je .next
 
-    ; Only walking enemies and stationary shells
+    ; Only walking enemies can be defeated
     cmp word [enemy_state+di],0
-    je .check_overlap
-
-    cmp word [enemy_state+di],1
     jne .next
 
-.check_overlap:
-    ; Check horizontal overlap
+    ; Horizontal collision
     mov ax,[enemy_x+bx]
     add ax,16
     cmp ax,[enemy_x+di]
@@ -660,8 +786,9 @@ CheckShellHits:
     cmp ax,[enemy_x+bx]
     jbe .next
 
-    ; Enemy defeated
+    ; Defeat enemy
     mov word [enemy_state+di],3
+    mov byte [enemy_grace+di],0
 
     ; Award 500 points
     add dword [score],500
@@ -827,15 +954,34 @@ DrawEnemies:
     xor bp,bp
 
 .loop:
+    ; Skip defeated and inactive enemies
     cmp word [enemy_state+bp],3
     je .next
 
+    cmp word [enemy_state+bp],5
+    je .next
+
+    ; Skip enemies completely left of screen
+    mov ax,[enemy_x+bp]
+    add ax,16
+    cmp ax,[camera_x]
+    jb .next
+
+    ; Skip enemies completely right of screen
+    mov ax,[camera_x]
+    add ax,320
+    cmp [enemy_x+bp],ax
+    jae .next
+
+    ; Calculate screen position
     mov di,[enemy_x+bp]
     sub di,[camera_x]
 
+    ; Draw flattened Goomba
     cmp word [enemy_state+bp],4
     je .flat
 
+    ; Select enemy sprite
     mov si,goomba_sprite
 
     cmp word [enemy_type+bp],0
@@ -850,13 +996,14 @@ DrawEnemies:
     jmp .draw
 
 .flat:
-    mov bx,156
+    mov bx,[enemy_y+bp]
+    add bx,12
     mov si,goomba_flat_shape
     call DrawShape
     jmp .next
 
 .draw:
-    mov bx,144
+    mov bx,[enemy_y+bp]
     mov ah,4
     call DrawSprite
 
@@ -1355,14 +1502,10 @@ UpdatePhysics:
     je .vertical
     mov byte [jump_was_down],1
     cmp byte [hero_on_ground],1
-    jne .air
+    jne .vertical
     mov byte [hero_on_ground],0
     mov byte [air_jumps],0
-    jmp .jump
-.air:                               ; one extra jump in the air
-    cmp byte [air_jumps],1
-    jae .vertical
-    inc byte [air_jumps]
+
 .jump:
     mov word [hero_vy],JUMP_SPEED
     jmp .vertical
@@ -1412,6 +1555,7 @@ sub ax,24
     mov word [hero_vy],0
     mov byte [hero_on_ground],1
     mov byte [air_jumps],0
+    mov byte [stomp_chain],0
     jmp .end
 .head:                              ; rising: head
     xor cx,cx
@@ -1582,9 +1726,6 @@ cmp ax,[mushroom_y]
 .done:
     ret
 
-; ==========================================
-; TITLE MENU
-; ==========================================
 ; ==========================================
 ; TITLE MENU
 ; ==========================================
@@ -1967,7 +2108,7 @@ koopa_shell_sprite:
 ; enemy start data: x[8], dir[8], state[8]
 enemy_init dw 96,240,400,520,760,880,640,840
            dw 1,-1,1,-1,1,-1,1,-1
-           dw 0,0,0,0,0,0,3,3
+           dw 5,5,5,5,5,5,3,3
 
 enemy_type dw 0,0,0,0,1,1,0,1
 
@@ -2013,6 +2154,8 @@ enemy_x times 24 dw 0
 enemy_dir equ enemy_x+16
 enemy_state equ enemy_x+32
 enemy_grace times 16 db 0
+enemy_y times 8 dw 144
+enemy_vy times 8 dw 0
 
 key_states times 128 db 0
 e0_prefix db 0
