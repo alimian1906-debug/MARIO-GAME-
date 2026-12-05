@@ -508,7 +508,20 @@ UpdateEnemies:
     add dx,8
     call CheckSolid
     test al,al
-    jnz .turn
+    jz .wall_clear
+
+    ; Stop a sliding shell when it hits a wall
+    cmp word [enemy_state+bx],2
+    je .stop_shell
+
+    ; Normal enemies turn around
+    jmp .turn
+
+.stop_shell:
+    neg word [enemy_dir+bx]
+    jmp .collide
+
+.wall_clear:
     ; Check collision with other active enemies
     xor di,di
 
@@ -532,6 +545,10 @@ UpdateEnemies:
     cmp ax,si
     jbe .enemy_next
 
+    ; Sliding shells pass through enemies
+    cmp word [enemy_state+bx],2
+    je .enemy_next
+
     jmp .turn
 
 .enemy_next:
@@ -539,11 +556,8 @@ UpdateEnemies:
     cmp di,16
     jb .enemy_check
 
-    ; Koopas turn at platform edges; Goombas walk off
+    ; All walking enemies turn at platform edges
     cmp word [enemy_state+bx],2
-    je .move
-
-    cmp word [enemy_type+bx],0
     je .move
 
     mov ax,si
