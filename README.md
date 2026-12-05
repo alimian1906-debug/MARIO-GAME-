@@ -13,9 +13,9 @@ The project demonstrates concepts from Computer Organization and Assembly Langua
 
 ## Team Members
 
-Ali Mardan
-Tauheed Ahmed
-Aun Shah
+- Ali Mardan
+- Tauheed Ahmed
+- Aun Shah
 
 ## GitHub Repository
 [https://github.com/alimian1906-debug/MARIO-GAME-](https://github.com/alimian1906-debug/MARIO-GAME-)
