@@ -13,11 +13,9 @@ The project demonstrates concepts from Computer Organization and Assembly Langua
 
 ## Team Members
 
-| Name | 
-|---|---|
-| Ali Mardan | 
-| Tauheed Ahmed |
-| Aun Shah | 
+Ali Mardan
+Tauheed Ahmed
+Aun Shah
 
 ## GitHub Repository
 [https://github.com/alimian1906-debug/MARIO-GAME-](https://github.com/alimian1906-debug/MARIO-GAME-)
@@ -80,13 +78,3 @@ The project uses keyboard and timer interrupt handling for input and game timing
 - The game is designed for the DOSBox environment.
 - Performance and keyboard behavior may vary in other emulators.
 - Any additional limitations discovered during testing should be documented here.
-
-## Team Contributions
-Add the actual contribution of each member below:
-
-- **Ali Mardan (25F-0120):** [Add contribution]
-- **Tauheed Ahmed (25F-0046):** [Add contribution]
-- **Aun Shah (22F-3143):** [Add contribution]
-
-## Academic Integrity
-This project was developed as a group submission for the Computer Organization and Assembly Language (COAL) course. All team members are responsible for understanding and explaining the submitted work.
